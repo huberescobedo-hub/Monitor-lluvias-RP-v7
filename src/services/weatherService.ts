@@ -89,8 +89,18 @@ export async function fetchHistoryRecords(): Promise<HistoricalForecastRecord[]>
   }
 }
 
-export async function fetchHistoricalAudit(date: string, mallId = 'all'): Promise<HistoricalAuditResponse> {
-  const response = await fetch(`/api/weather/historical?date=${encodeURIComponent(date)}&mallId=${encodeURIComponent(mallId)}`);
+export async function fetchHistoricalAudit(
+  startDate: string,
+  endDate?: string,
+  mallId = 'all'
+): Promise<HistoricalAuditResponse> {
+  const effectiveEnd = endDate || startDate;
+  const params = new URLSearchParams({
+    startDate,
+    endDate: effectiveEnd,
+    mallId
+  });
+  const response = await fetch(`/api/weather/historical?${params.toString()}`);
   if (!response.ok) {
     const errJson = await response.json().catch(() => ({}));
     throw new Error(errJson.error || `Error consultando auditoría histórica: ${response.statusText}`);

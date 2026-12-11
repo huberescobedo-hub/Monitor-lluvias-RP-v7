@@ -28,7 +28,7 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const isRefreshLocked = cooldownMinutesLeft > 0;
   return (
-    <header className="bg-[#7300E1] text-white shadow-md border-b border-[#5e00b8] sticky top-0 z-30">
+    <header className="bg-[#7300E1] text-white shadow-md border-b border-[#5e00b8] sticky top-0 z-[1100]">
       <div className="max-w-[1720px] mx-auto px-4 sm:px-6 py-3 flex flex-col md:flex-row items-center justify-between gap-4">
         
         {/* Brand & Identity */}

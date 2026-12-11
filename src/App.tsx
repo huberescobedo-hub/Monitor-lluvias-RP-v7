@@ -362,7 +362,7 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           
           {/* Map Column (7 cols on desktop) */}
-          <div className="lg:col-span-7 xl:col-span-7 relative">
+          <div className="lg:col-span-7 xl:col-span-7 relative isolate z-10">
             
             {/* Layer Controls Over Map */}
             <LayerControls

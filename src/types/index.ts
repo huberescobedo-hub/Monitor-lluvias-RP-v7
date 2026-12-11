@@ -174,6 +174,15 @@ export interface HistoricalHourlyPoint {
 
 export type AuditVerdict = 'CONFIRMADO_LLUVIA' | 'GARUA_DETECTADA' | 'DIA_SECO' | 'SIN_DATOS';
 
+export interface HistoricalDailyPoint {
+  date: string; // "2026-10-15"
+  totalRainMm: number;
+  peakHourMm: number;
+  peakHourTime: string;
+  hoursWithRain: number;
+  riesgoCalculado: RiskLevel;
+}
+
 export interface MallHistoricalAudit {
   mallId: string;
   mallNombre: string;
@@ -182,10 +191,17 @@ export interface MallHistoricalAudit {
   zonaClimatica: ClimateZone;
   latitud: number;
   longitud: number;
-  date: string; // "2026-10-15"
-  totalRainMm: number;
+  date: string; // "2026-10-15" or "2026-10-15 al 2026-10-22"
+  startDate: string;
+  endDate: string;
+  daysCount: number;
+  totalRainMm: number; // Acumulado total en el rango
+  maxDailyRainMm: number; // Mayor precipitación en un solo día (24h) del rango
+  maxDailyRainDate: string; // Fecha del día con mayor lluvia
   peakHourMm: number;
   peakHourTime: string; // "22:00"
+  peakHourDate?: string; // "2026-10-15"
+  daysWithRain: number;
   hoursWithRain: number;
   avgRelativeHumidity: number;
   maxRelativeHumidity: number;
@@ -196,12 +212,16 @@ export interface MallHistoricalAudit {
   accionRecomendada: string;
   registradoEnBackend: boolean;
   registroBackendDetalle?: HistoricalForecastRecord | null;
+  dailyBreakdown: HistoricalDailyPoint[];
   hourly: HistoricalHourlyPoint[];
   fuenteUrl: string;
 }
 
 export interface HistoricalAuditResponse {
   date: string;
+  startDate: string;
+  endDate: string;
+  daysCount: number;
   mallId: string;
   results: MallHistoricalAudit[];
   totalMalls: number;
@@ -209,6 +229,14 @@ export interface HistoricalAuditResponse {
   maxRainMall: {
     nombre: string;
     mm: number;
+    date?: string;
+    peakHourMm?: number;
+    peakHourTime?: string;
+  } | null;
+  maxAccumulatedMall: {
+    nombre: string;
+    mm: number;
+    daysWithRain?: number;
   } | null;
 }
 

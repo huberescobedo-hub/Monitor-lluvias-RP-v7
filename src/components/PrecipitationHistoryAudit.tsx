@@ -10,7 +10,6 @@ import {
   ExternalLink,
   ShieldAlert,
   Clock,
-  Database,
   Building2,
   ChevronRight,
   Info,
@@ -35,17 +34,30 @@ interface PrecipitationHistoryAuditProps {
   defaultMallId?: string;
 }
 
+function getLimaTodayIso(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Lima' }).format(new Date());
+}
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
 export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps> = ({
   onClose,
   defaultDate = '2026-10-15',
   defaultMallId = 'all'
 }) => {
-  const [selectedDate, setSelectedDate] = useState<string>(defaultDate);
+  const todayLima = useMemo(() => getLimaTodayIso(), []);
+  const [startDate, setStartDate] = useState<string>(defaultDate);
+  const [endDate, setEndDate] = useState<string>(defaultDate);
   const [selectedMallId, setSelectedMallId] = useState<string>(defaultMallId);
   const [activeMallDetailId, setActiveMallDetailId] = useState<string | null>(
     defaultMallId !== 'all' ? defaultMallId : null
   );
-  
+  const [selectedChartDate, setSelectedChartDate] = useState<string>(defaultDate);
+
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [auditData, setAuditData] = useState<HistoricalAuditResponse | null>(null);
@@ -55,33 +67,51 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
   const [filterOnlyRain, setFilterOnlyRain] = useState<boolean>(false);
   const [filterZone, setFilterZone] = useState<string>('all');
 
-  // Preset quick audit dates
-  const PRESET_DATES = [
-    { label: '15 Octubre (Auditoría)', date: '2026-10-15' },
-    { label: '22 Octubre (Ayer - Garúa)', date: '2026-10-22' },
-    { label: '21 Octubre', date: '2026-10-21' },
-    { label: '18 Octubre', date: '2026-10-18' },
-    { label: '12 Octubre', date: '2026-10-12' }
-  ];
+  // Preset quick audit dates & ranges
+  const PRESET_RANGES = useMemo(() => [
+    { label: 'Últimos 7 días', start: shiftIsoDate(todayLima, -6), end: todayLima },
+    { label: 'Últimos 15 días', start: shiftIsoDate(todayLima, -14), end: todayLima },
+    { label: '15–22 Octubre (8 días)', start: '2026-10-15', end: '2026-10-22' },
+    { label: '15 Octubre (1 día)', start: '2026-10-15', end: '2026-10-15' },
+    { label: '22 Octubre (Garúa)', start: '2026-10-22', end: '2026-10-22' }
+  ], [todayLima]);
 
   // Alphabetically sorted malls for selector
   const sortedMalls = useMemo(() => {
     return [...REAL_PLAZA_MALLS].sort((a, b) => a.nombre.localeCompare(b.nombre));
   }, []);
 
+  const handleStartDateChange = (newStart: string) => {
+    if (!newStart) return;
+    setStartDate(newStart);
+    if (newStart > endDate) {
+      setEndDate(newStart);
+    }
+  };
+
+  const handleEndDateChange = (newEnd: string) => {
+    if (!newEnd) return;
+    setEndDate(newEnd);
+    if (newEnd < startDate) {
+      setStartDate(newEnd);
+    }
+  };
+
   // Fetch audit data
-  const loadAudit = async (date: string, mallId: string) => {
+  const loadAudit = async (sDate: string, eDate: string, mallId: string) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchHistoricalAudit(date, mallId);
+      const res = await fetchHistoricalAudit(sDate, eDate, mallId);
       setAuditData(res);
       if (mallId !== 'all') {
         setActiveMallDetailId(mallId);
-      } else if (res.results.length > 0 && !activeMallDetailId) {
-        // Pick mall with highest rain or first
-        const maxRain = res.results.find(r => r.totalRainMm > 0) || res.results[0];
-        setActiveMallDetailId(maxRain.mallId);
+      } else if (res.results.length > 0) {
+        setActiveMallDetailId(prev => {
+          if (prev && res.results.some(r => r.mallId === prev)) return prev;
+          const maxRain = res.results.find(r => r.totalRainMm > 0) || res.results[0];
+          return maxRain.mallId;
+        });
       }
     } catch (err: any) {
       console.error('Audit query error:', err);
@@ -92,14 +122,21 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
   };
 
   useEffect(() => {
-    loadAudit(selectedDate, selectedMallId);
-  }, [selectedDate, selectedMallId]);
+    loadAudit(startDate, endDate, selectedMallId);
+  }, [startDate, endDate, selectedMallId]);
 
   // Active detail item
   const activeDetail = useMemo(() => {
     if (!auditData) return null;
     return auditData.results.find(r => r.mallId === activeMallDetailId) || auditData.results[0] || null;
   }, [auditData, activeMallDetailId]);
+
+  // Sync selected hourly day inside multi-day range to the peak rain day
+  useEffect(() => {
+    if (activeDetail) {
+      setSelectedChartDate(activeDetail.maxDailyRainDate || activeDetail.startDate);
+    }
+  }, [activeDetail?.mallId, activeDetail?.startDate, activeDetail?.endDate, activeDetail?.maxDailyRainDate]);
 
   // Filtered table results
   const filteredTableResults = useMemo(() => {
@@ -124,7 +161,10 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
   const handleExportCSV = () => {
     if (!auditData || auditData.results.length === 0) return;
     const headers = [
-      'Fecha',
+      'Fecha / Rango',
+      'Desde',
+      'Hasta',
+      'Días Auditados',
       'Mall ID',
       'Sede Real Plaza',
       'Ciudad',
@@ -132,9 +172,12 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
       'Zona Climática',
       'Latitud Azotea',
       'Longitud Azotea',
-      'Lluvia 24h (mm)',
+      'Lluvia Acumulada Rango (mm)',
+      'Precipitación Máxima Diaria (mm)',
+      'Fecha Máxima Diaria',
       'Pico Horario (mm/h)',
       'Hora Pico',
+      'Días con Lluvia',
       'Horas de Lluvia',
       'Humedad Relativa Media (%)',
       'Humedad Relativa Max (%)',
@@ -146,7 +189,10 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
     ];
 
     const rows = auditData.results.map(r => [
-      r.date,
+      `"${r.date}"`,
+      r.startDate,
+      r.endDate,
+      r.daysCount,
       r.mallId,
       `"${r.mallNombre}"`,
       `"${r.ciudad}"`,
@@ -155,8 +201,11 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
       r.latitud,
       r.longitud,
       r.totalRainMm,
+      r.maxDailyRainMm,
+      r.maxDailyRainDate,
       r.peakHourMm,
       r.peakHourTime,
+      r.daysWithRain,
       r.hoursWithRain,
       r.avgRelativeHumidity,
       r.maxRelativeHumidity,
@@ -170,8 +219,9 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
     const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
+    const fileRangeTag = startDate === endDate ? startDate : `${startDate}_al_${endDate}`;
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `auditoria_precipitacion_realplaza_${selectedDate}.csv`);
+    link.setAttribute('download', `auditoria_precipitacion_realplaza_${fileRangeTag}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -239,12 +289,35 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
     }
   };
 
-  // Find max hourly precipitation in activeDetail for chart scale
+  // Active day hourly points (for single day or selected day inside range)
+  const activeDayHourly = useMemo(() => {
+    if (!activeDetail || !activeDetail.hourly) return [];
+    if (activeDetail.daysCount <= 1) return activeDetail.hourly;
+    return activeDetail.hourly.filter(h => h.fullTime.startsWith(selectedChartDate));
+  }, [activeDetail, selectedChartDate]);
+
+  const activeDaySummary = useMemo(() => {
+    if (!activeDetail || !activeDetail.dailyBreakdown) return null;
+    return activeDetail.dailyBreakdown.find(d => d.date === selectedChartDate) || activeDetail.dailyBreakdown[0] || null;
+  }, [activeDetail, selectedChartDate]);
+
+  // Find max hourly precipitation in activeDayHourly for chart scale
   const maxHourlyInActive = useMemo(() => {
-    if (!activeDetail || !activeDetail.hourly || activeDetail.hourly.length === 0) return 1;
-    const maxVal = Math.max(...activeDetail.hourly.map(h => h.precipitationMm), 0);
-    return Math.max(maxVal, 0.5); // minimum ceiling 0.5mm
+    if (activeDayHourly.length === 0) return 1;
+    const maxVal = Math.max(...activeDayHourly.map(h => h.precipitationMm), 0);
+    return Math.max(maxVal, 0.5);
+  }, [activeDayHourly]);
+
+  const maxDailyInActive = useMemo(() => {
+    if (!activeDetail || !activeDetail.dailyBreakdown || activeDetail.dailyBreakdown.length === 0) return 1;
+    const maxVal = Math.max(...activeDetail.dailyBreakdown.map(d => d.totalRainMm), 0);
+    return Math.max(maxVal, 0.5);
   }, [activeDetail]);
+
+  const daysCountComputed = useMemo(() => {
+    if (!startDate || !endDate || endDate < startDate) return 1;
+    return Math.floor((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86400000) + 1;
+  }, [startDate, endDate]);
 
   return (
     <div className="bg-neutral-50 min-h-screen text-neutral-900 pb-16">
@@ -341,66 +414,98 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
               </div>
             </div>
 
-            {/* Custom Date Picker */}
-            <div className="lg:col-span-3">
+            {/* Custom Date Range Picker (Desde - Hasta) */}
+            <div className="lg:col-span-4">
               <label className="block text-xs font-black text-neutral-800 uppercase tracking-wider mb-1.5">
-                Fecha de Auditoría:
+                Rango de Fechas de Auditoría:
               </label>
-              <div className="relative">
-                <input
-                  type="date"
-                  value={selectedDate}
-                  max={new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Lima' }).format(new Date())}
-                  onChange={(e) => setSelectedDate(e.target.value)}
-                  className="w-full bg-neutral-50 hover:bg-neutral-100 border border-neutral-300 rounded-xl px-3.5 py-2 text-sm font-bold text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#7300E1] cursor-pointer"
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="block text-[10px] font-bold text-neutral-500 uppercase mb-0.5">Desde</span>
+                  <input
+                    type="date"
+                    value={startDate}
+                    max={todayLima}
+                    onChange={(e) => handleStartDateChange(e.target.value)}
+                    className="w-full bg-neutral-50 hover:bg-neutral-100 border border-neutral-300 rounded-xl px-3 py-2 text-sm font-bold text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#7300E1] cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold text-neutral-500 uppercase mb-0.5">Hasta</span>
+                  <input
+                    type="date"
+                    value={endDate}
+                    min={startDate}
+                    max={todayLima}
+                    onChange={(e) => handleEndDateChange(e.target.value)}
+                    className="w-full bg-neutral-50 hover:bg-neutral-100 border border-neutral-300 rounded-xl px-3 py-2 text-sm font-bold text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#7300E1] cursor-pointer"
+                  />
+                </div>
               </div>
             </div>
 
             {/* Quick Preset Buttons */}
-            <div className="lg:col-span-5">
+            <div className="lg:col-span-4">
               <label className="block text-xs font-bold text-neutral-600 uppercase tracking-wider mb-1.5">
                 Accesos rápidos de auditoría:
               </label>
               <div className="flex flex-wrap gap-2">
-                {PRESET_DATES.map(p => (
-                  <button
-                    key={p.date}
-                    onClick={() => setSelectedDate(p.date)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      selectedDate === p.date
-                        ? 'bg-[#7300E1] text-white shadow-xs ring-1 ring-[#7300E1]'
-                        : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-800 border border-neutral-200'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
+                {PRESET_RANGES.map(p => {
+                  const isActive = startDate === p.start && endDate === p.end;
+                  return (
+                    <button
+                      key={p.label}
+                      onClick={() => {
+                        setStartDate(p.start);
+                        setEndDate(p.end);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-[#7300E1] text-white shadow-xs ring-1 ring-[#7300E1]'
+                          : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-800 border border-neutral-200'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
           </div>
 
-          {/* Prompt banner reminder */}
-          <div className="mt-3.5 pt-3 border-t border-neutral-100 flex items-center justify-between text-sm text-neutral-600">
+          {/* Prompt banner reminder & error alert */}
+          <div className="mt-3.5 pt-3 border-t border-neutral-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm text-neutral-600">
             <div className="flex items-center gap-2">
-              <Info className="w-4 h-4 text-[#7300E1]" />
+              <Info className="w-4 h-4 text-[#7300E1] shrink-0" />
               <span>
-                Auditoría activa para: <strong className="text-neutral-900">{selectedDate}</strong> · Las lecturas corresponden directamente a la telemetría atmosférica en la azotea comercial.
+                Auditoría activa{' '}
+                {startDate === endDate ? (
+                  <>para el <strong className="text-neutral-900">{startDate}</strong> (1 día)</>
+                ) : (
+                  <>del <strong className="text-neutral-900">{startDate}</strong> al <strong className="text-neutral-900">{endDate}</strong> ({daysCountComputed} días)</>
+                )}
+                {' · '}Las lecturas corresponden directamente a la telemetría atmosférica en la azotea comercial.
               </span>
             </div>
             {loading && (
-              <div className="flex items-center gap-1.5 text-[#7300E1] font-bold animate-pulse text-sm">
+              <div className="flex items-center gap-1.5 text-[#7300E1] font-bold animate-pulse text-sm shrink-0">
                 <RefreshCw className="w-4 h-4 animate-spin" />
                 <span>Consultando archivo meteorológico...</span>
               </div>
             )}
           </div>
+          {error && (
+            <div className="mt-3 p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
         </div>
 
-        {/* 3. KPI Summary Bar for the Date */}
+        {/* 3. KPI Summary Bar for the Date / Date Range (5 Cards: Max vs Accumulated separated) */}
         {auditData && (
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
             
             <div className="bg-white p-4 sm:p-5 rounded-xl border border-neutral-200 shadow-xs">
               <div className="flex items-center justify-between text-neutral-600 mb-1.5">
@@ -430,10 +535,11 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                 <span className="text-sm text-neutral-500 font-medium">de {auditData.totalMalls} sedes</span>
               </div>
               <p className="text-xs text-neutral-500 mt-1 font-medium">
-                {auditData.mallsWithRain > 0 ? 'Eventos registrados en azotea' : 'Jornada seca sin lluvia nacional'}
+                {auditData.mallsWithRain > 0 ? 'Eventos registrados en azotea' : 'Jornada seca sin lluvia'}
               </p>
             </div>
 
+            {/* Precipitación Máxima (Mayor registro diario 24h en el rango) */}
             <div className="bg-white p-4 sm:p-5 rounded-xl border border-neutral-200 shadow-xs">
               <div className="flex items-center justify-between text-neutral-600 mb-1.5">
                 <span className="text-xs font-black uppercase tracking-wider">Precipitación Máxima</span>
@@ -443,16 +549,48 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                 <span className="text-3xl font-black text-neutral-900 font-mono tabular-nums">
                   {auditData.maxRainMall ? `${auditData.maxRainMall.mm.toFixed(1)} mm` : '0.0 mm'}
                 </span>
+                {auditData.daysCount > 1 && (
+                  <span className="text-xs text-neutral-500 font-semibold">/ día</span>
+                )}
               </div>
-              <p className="text-xs text-neutral-500 mt-1 truncate font-medium">
-                {auditData.maxRainMall ? auditData.maxRainMall.nombre : 'Sin acumulación de agua'}
+              <p className="text-xs text-neutral-500 mt-1 truncate font-medium" title={auditData.maxRainMall ? `${auditData.maxRainMall.nombre} (${auditData.maxRainMall.date || ''})` : ''}>
+                {auditData.maxRainMall
+                  ? `${auditData.maxRainMall.nombre}${auditData.daysCount > 1 && auditData.maxRainMall.date ? ` (${auditData.maxRainMall.date})` : ''}`
+                  : 'Sin lluvia registrada'}
+              </p>
+              {auditData.maxRainMall?.peakHourMm !== undefined && auditData.maxRainMall.peakHourMm > 0 && (
+                <p className="text-[11px] text-sky-700 font-semibold mt-0.5 font-mono">
+                  Pico: {auditData.maxRainMall.peakHourMm.toFixed(1)} mm/h ({auditData.maxRainMall.peakHourTime})
+                </p>
+              )}
+            </div>
+
+            {/* Precipitación Acumulada (Total acumulado en el rango de fechas) */}
+            <div className="bg-white p-4 sm:p-5 rounded-xl border border-purple-200/90 shadow-xs">
+              <div className="flex items-center justify-between text-neutral-600 mb-1.5">
+                <span className="text-xs font-black uppercase tracking-wider text-[#7300E1]">Precipitación Acumulada</span>
+                <Droplets className="w-5 h-5 text-[#7300E1]" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-3xl font-black text-[#7300E1] font-mono tabular-nums">
+                  {auditData.maxAccumulatedMall ? `${auditData.maxAccumulatedMall.mm.toFixed(1)} mm` : '0.0 mm'}
+                </span>
+              </div>
+              <p className="text-xs text-neutral-500 mt-1 truncate font-medium" title={auditData.maxAccumulatedMall?.nombre || ''}>
+                {auditData.maxAccumulatedMall
+                  ? auditData.maxAccumulatedMall.nombre
+                  : 'Sin acumulación en el rango'}
+              </p>
+              <p className="text-[11px] text-neutral-500 font-medium mt-0.5">
+                Acumulado en {auditData.daysCount} {auditData.daysCount === 1 ? 'día' : 'días'}
+                {auditData.maxAccumulatedMall?.daysWithRain ? ` · ${auditData.maxAccumulatedMall.daysWithRain}d con lluvia` : ''}
               </p>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-xs">
-              <div className="flex items-center justify-between text-neutral-500 mb-1">
-                <span className="text-xs font-semibold">Calibración de Riesgo</span>
-                <ShieldAlert className="w-4 h-4 text-amber-600" />
+            <div className="bg-white p-4 sm:p-5 rounded-xl border border-neutral-200 shadow-xs col-span-2 sm:col-span-1">
+              <div className="flex items-center justify-between text-neutral-500 mb-1.5">
+                <span className="text-xs font-black uppercase tracking-wider">Calibración de Riesgo</span>
+                <ShieldAlert className="w-5 h-5 text-amber-600" />
               </div>
               <div className="flex items-baseline gap-2">
                 <span className="text-xl font-black text-neutral-900">
@@ -463,7 +601,7 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                     : 'CONDICIÓN NORMAL'}
                 </span>
               </div>
-              <p className="text-[11px] text-neutral-500 mt-1">
+              <p className="text-xs text-neutral-500 mt-1">
                 Umbrales diferenciados Lima vs Provincias
               </p>
             </div>
@@ -537,7 +675,7 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                       <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                     )}
                     <span className={activeDetail.totalRainMm >= 2.0 ? 'text-red-900' : activeDetail.totalRainMm > 0 ? 'text-sky-900' : 'text-emerald-900'}>
-                      Diagnóstico de Auditoría ({selectedDate})
+                      Diagnóstico de Auditoría ({activeDetail.date})
                     </span>
                   </div>
                   <p className="text-xs text-neutral-800 leading-relaxed font-medium">
@@ -556,59 +694,25 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                   </p>
                   {activeDetail.zonaClimatica === 'Costa centro' && (
                     <p className="text-[11px] text-purple-900 font-semibold mt-2 pt-2 border-t border-purple-200/60">
-                      ⚡ <strong>Criterio Geográfico Lima Metropolitana:</strong> La ciudad carece de redes de drenaje pluvial público y los techos de centros comerciales son planos. Por ello, una llovizna persistente de {activeDetail.totalRainMm} mm generó una evaluación de riesgo mucho más estricta para salvaguardar tableros, juntas y accesos.
+                      ⚡ <strong>Criterio Geográfico Lima Metropolitana:</strong> La ciudad carece de redes de drenaje pluvial público y los techos de centros comerciales son planos. Por ello, una llovizna persistente de {activeDetail.maxDailyRainMm} mm diarios generó una evaluación de riesgo mucho más estricta para salvaguardar tableros, juntas y accesos.
                     </p>
                   )}
                 </div>
 
-                {/* Backend Telemetry Log Verification */}
-                <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200 text-xs flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Database className="w-4 h-4 text-[#7300E1]" />
-                    <div>
-                      <span className="font-bold text-neutral-900">Registro en Backend de Sesión: </span>
-                      <span className="text-neutral-600">
-                        {activeDetail.registradoEnBackend
-                          ? 'Sincronizado y archivado en histórico de telemetría'
-                          : 'Validado retrospectivamente vía Reanálisis Atmosférico Directo'}
-                      </span>
-                    </div>
-                  </div>
-                  <span className={`px-2.5 py-0.5 rounded text-[10px] font-bold ${
-                    activeDetail.registradoEnBackend
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-neutral-200 text-neutral-700'
-                  }`}>
-                    {activeDetail.registradoEnBackend ? 'VERIFICADO EN LOG' : 'DATOS TELEMETRÍA OK'}
-                  </span>
-                </div>
-
               </div>
 
-              {/* Right Column: Key Day Metrics Cards */}
-              <div className="lg:col-span-5 grid grid-cols-2 gap-3 self-start">
+              {/* Right Column: Key Period Metrics Cards (3 non-redundant cards) */}
+              <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 gap-3 self-start">
                 
-                <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200">
-                  <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider block">
-                    Precipitación Total
-                  </span>
-                  <div className="text-2xl font-black text-[#7300E1] mt-1">
-                    {activeDetail.totalRainMm.toFixed(1)} <span className="text-xs font-semibold text-neutral-500">mm / 24h</span>
-                  </div>
-                  <span className="text-[10px] text-neutral-400 mt-0.5 block">
-                    Acumulado 00:00 - 23:59
-                  </span>
-                </div>
-
                 <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200">
                   <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider block">
                     Pico Horario
                   </span>
-                  <div className="text-2xl font-black text-sky-700 mt-1">
+                  <div className="text-2xl font-black text-sky-700 mt-1 font-mono tabular-nums">
                     {activeDetail.peakHourMm.toFixed(1)} <span className="text-xs font-semibold text-neutral-500">mm/h</span>
                   </div>
-                  <span className="text-[10px] text-neutral-600 font-semibold mt-0.5 block">
-                    Registrado a las {activeDetail.peakHourTime} hrs
+                  <span className="text-[11px] text-neutral-600 font-semibold mt-0.5 block">
+                    A las {activeDetail.peakHourTime} hrs{activeDetail.daysCount > 1 && activeDetail.peakHourDate ? ` (${activeDetail.peakHourDate})` : ''}
                   </span>
                 </div>
 
@@ -616,11 +720,13 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                   <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider block">
                     Horas con Lluvia
                   </span>
-                  <div className="text-2xl font-black text-neutral-900 mt-1">
+                  <div className="text-2xl font-black text-neutral-900 mt-1 font-mono tabular-nums">
                     {activeDetail.hoursWithRain} <span className="text-xs font-semibold text-neutral-500">horas</span>
                   </div>
-                  <span className="text-[10px] text-neutral-400 mt-0.5 block">
-                    {activeDetail.hoursWithRain > 0 ? 'Lluvia o llovizna activa' : 'Día continuo seco'}
+                  <span className="text-[11px] text-neutral-500 mt-0.5 block">
+                    {activeDetail.daysCount > 1
+                      ? `En ${activeDetail.daysWithRain} de ${activeDetail.daysCount} días`
+                      : activeDetail.hoursWithRain > 0 ? 'Lluvia o llovizna activa' : 'Día continuo seco'}
                   </span>
                 </div>
 
@@ -628,10 +734,10 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                   <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider block">
                     Humedad Relativa
                   </span>
-                  <div className="text-2xl font-black text-neutral-900 mt-1">
+                  <div className="text-2xl font-black text-neutral-900 mt-1 font-mono tabular-nums">
                     {activeDetail.avgRelativeHumidity}%
                   </div>
-                  <span className="text-[10px] text-neutral-400 mt-0.5 block">
+                  <span className="text-[11px] text-neutral-500 mt-0.5 block">
                     Máximo: {activeDetail.maxRelativeHumidity}%
                   </span>
                 </div>
@@ -640,75 +746,158 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
 
             </div>
 
-            {/* 5. Hourly Breakdown Bar Chart (00:00 to 23:00) */}
-            <div className="p-5 sm:p-6 border-t border-neutral-200 bg-neutral-50/50">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-[#7300E1]" />
-                  <span className="font-extrabold text-xs text-neutral-900 uppercase tracking-wider">
-                    Curva Horaria de Precipitación (00:00 - 23:00) · {activeDetail.mallNombre}
+            {/* 5. Daily Breakdown (when range > 1 day) + Hourly Breakdown Bar Chart */}
+            <div className="p-5 sm:p-6 border-t border-neutral-200 bg-neutral-50/50 space-y-5">
+              {activeDetail.daysCount > 1 && activeDetail.dailyBreakdown && activeDetail.dailyBreakdown.length > 0 && (
+                <div>
+                  <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <Calendar className="w-4 h-4 text-[#7300E1]" />
+                      <span className="font-extrabold text-xs text-neutral-900 uppercase tracking-wider">
+                        Evolución Diaria en el Rango ({activeDetail.startDate} al {activeDetail.endDate}) · {activeDetail.mallNombre}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-neutral-500 font-mono">
+                      Haz clic en un día para ver su curva horaria · Máx. diario: {activeDetail.maxDailyRainMm.toFixed(1)} mm ({activeDetail.maxDailyRainDate})
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-4 sm:p-5 rounded-xl border border-neutral-200 shadow-2xs overflow-x-auto">
+                    <div
+                      className="grid gap-2 h-40 items-end pt-7 pb-2 border-b border-neutral-100 min-w-[420px]"
+                      style={{ gridTemplateColumns: `repeat(${activeDetail.dailyBreakdown.length}, minmax(0, 1fr))` }}
+                    >
+                      {activeDetail.dailyBreakdown.map((d) => {
+                        const heightPct = maxDailyInActive > 0 ? Math.max(10, (d.totalRainMm / maxDailyInActive) * 100) : 10;
+                        const hasRain = d.totalRainMm > 0;
+                        const isMaxDay = d.date === activeDetail.maxDailyRainDate && hasRain;
+                        const isSelectedDay = d.date === selectedChartDate;
+                        const valueTextSize = activeDetail.dailyBreakdown.length > 16 ? 'text-[11px]' : 'text-xs sm:text-sm';
+
+                        return (
+                          <button
+                            key={d.date}
+                            type="button"
+                            onClick={() => setSelectedChartDate(d.date)}
+                            className="flex flex-col items-center h-full justify-end group relative cursor-pointer focus:outline-none"
+                            title={`${d.date}: ${d.totalRainMm.toFixed(1)} mm (Pico ${d.peakHourMm} mm/h)`}
+                          >
+                            {hasRain && (
+                              <span className={`${valueTextSize} font-extrabold leading-none mb-1.5 font-mono tabular-nums ${isMaxDay ? 'text-red-600' : 'text-sky-700'}`}>
+                                {d.totalRainMm.toFixed(1)}
+                              </span>
+                            )}
+                            <div
+                              style={{ height: `${hasRain ? heightPct : 6}%` }}
+                              className={`w-full max-w-[40px] rounded-t-sm transition-all duration-200 ${
+                                isSelectedDay
+                                  ? 'ring-2 ring-[#7300E1] ring-offset-1 ' + (isMaxDay ? 'bg-gradient-to-t from-red-600 to-amber-500' : hasRain ? 'bg-[#7300E1]' : 'bg-purple-200')
+                                  : isMaxDay
+                                  ? 'bg-gradient-to-t from-red-600 to-amber-500'
+                                  : hasRain
+                                  ? 'bg-gradient-to-t from-[#0284c7] to-[#38bdf8] group-hover:from-sky-500 group-hover:to-sky-400'
+                                  : 'bg-neutral-100 group-hover:bg-neutral-200'
+                              }`}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div
+                      className="grid gap-2 text-center mt-2.5 text-xs font-mono min-w-[420px]"
+                      style={{ gridTemplateColumns: `repeat(${activeDetail.dailyBreakdown.length}, minmax(0, 1fr))` }}
+                    >
+                      {activeDetail.dailyBreakdown.map((d, idx) => {
+                        const isSelectedDay = d.date === selectedChartDate;
+                        const shortLabel = `${d.date.slice(8, 10)}/${d.date.slice(5, 7)}`;
+                        const showLabel = activeDetail.dailyBreakdown.length <= 16 || idx % 2 === 0 || isSelectedDay;
+                        return (
+                          <span
+                            key={d.date}
+                            className={isSelectedDay ? 'font-black text-[#7300E1]' : showLabel ? 'font-semibold text-neutral-700' : 'text-transparent'}
+                          >
+                            {shortLabel}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-[#7300E1]" />
+                    <span className="font-extrabold text-xs text-neutral-900 uppercase tracking-wider">
+                      Curva Horaria de Precipitación (00:00 - 23:00){activeDetail.daysCount > 1 ? ` · ${selectedChartDate}` : ''} · {activeDetail.mallNombre}
+                    </span>
+                  </div>
+                  <span className="text-xs text-neutral-600 font-mono font-semibold">
+                    {activeDetail.daysCount > 1 && activeDaySummary
+                      ? `Día: ${activeDaySummary.totalRainMm.toFixed(1)} mm · Pico: ${activeDaySummary.peakHourMm} mm/h (${activeDaySummary.peakHourTime})`
+                      : `Pico: ${activeDetail.peakHourMm} mm/h (${activeDetail.peakHourTime})`}
                   </span>
                 </div>
-                <span className="text-[11px] text-neutral-500 font-mono">
-                  Pico: {activeDetail.peakHourMm} mm/h ({activeDetail.peakHourTime})
-                </span>
-              </div>
 
-              {/* Bar Chart Visualization */}
-              <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-2xs">
-                <div className="grid grid-cols-24 gap-1 sm:gap-1.5 h-36 items-end pt-4 pb-2 border-b border-neutral-100">
-                  {activeDetail.hourly.map((h) => {
-                    const heightPct = maxHourlyInActive > 0 ? Math.max(8, (h.precipitationMm / maxHourlyInActive) * 100) : 8;
-                    const hasRain = h.precipitationMm > 0;
-                    const isPeak = h.hour === activeDetail.peakHourTime && hasRain;
+                {/* Bar Chart Visualization */}
+                <div className="bg-white p-4 sm:p-5 rounded-xl border border-neutral-200 shadow-2xs">
+                  <div className="grid grid-cols-24 gap-1 sm:gap-1.5 h-44 items-end pt-7 pb-2 border-b border-neutral-100">
+                    {activeDayHourly.map((h) => {
+                      const heightPct = maxHourlyInActive > 0 ? Math.max(10, (h.precipitationMm / maxHourlyInActive) * 100) : 10;
+                      const hasRain = h.precipitationMm > 0;
+                      const dayPeakTime = activeDaySummary ? activeDaySummary.peakHourTime : activeDetail.peakHourTime;
+                      const isPeak = h.hour === dayPeakTime && hasRain;
 
-                    return (
-                      <div
-                        key={h.hour}
-                        className="flex flex-col items-center h-full justify-end group relative cursor-pointer"
-                      >
-                        {/* Tooltip */}
-                        <div className="absolute bottom-full mb-2 hidden group-hover:flex flex-col items-center z-20 pointer-events-none">
-                          <div className="bg-neutral-900 text-white text-[10px] px-2 py-1.5 rounded shadow-lg whitespace-nowrap text-center">
-                            <p className="font-bold">{h.hour} hrs</p>
-                            <p className="text-sky-300 font-bold">{h.precipitationMm} mm</p>
-                            <p className="text-neutral-300">{h.temperatureC}°C · {h.relativeHumidity}% HR</p>
-                          </div>
-                          <div className="w-2 h-2 bg-neutral-900 rotate-45 -mt-1"></div>
-                        </div>
-
-                        {/* Rain Value Label on top of bar if non-zero */}
-                        {hasRain && (
-                          <span className={`text-[9px] font-bold mb-1 ${isPeak ? 'text-red-600' : 'text-sky-600'}`}>
-                            {h.precipitationMm}
-                          </span>
-                        )}
-
-                        {/* Bar */}
+                      return (
                         <div
-                          style={{ height: `${hasRain ? heightPct : 6}%` }}
-                          className={`w-full rounded-t-sm transition-all duration-300 ${
-                            isPeak
-                              ? 'bg-gradient-to-t from-red-600 to-amber-500 ring-1 ring-red-400'
-                              : hasRain
-                              ? 'bg-gradient-to-t from-[#0284c7] to-[#38bdf8] group-hover:from-sky-500 group-hover:to-sky-400'
-                              : 'bg-neutral-100 group-hover:bg-neutral-200'
-                          }`}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
+                          key={h.fullTime}
+                          className="flex flex-col items-center h-full justify-end group relative cursor-pointer"
+                        >
+                          {/* Tooltip */}
+                          <div className="absolute bottom-full mb-2 hidden group-hover:flex flex-col items-center z-20 pointer-events-none">
+                            <div className="bg-neutral-900 text-white text-xs px-2.5 py-1.5 rounded shadow-lg whitespace-nowrap text-center">
+                              <p className="font-bold">{h.hour} hrs</p>
+                              <p className="text-sky-300 font-bold">{h.precipitationMm} mm</p>
+                              <p className="text-neutral-300">{h.temperatureC}°C · {h.relativeHumidity}% HR</p>
+                            </div>
+                            <div className="w-2 h-2 bg-neutral-900 rotate-45 -mt-1"></div>
+                          </div>
 
-                {/* X Axis Time Labels */}
-                <div className="grid grid-cols-24 gap-1 sm:gap-1.5 text-center mt-2 text-[9px] text-neutral-400 font-mono">
-                  {activeDetail.hourly.map((h, i) => (
-                    <span key={h.hour} className={i % 3 === 0 ? 'font-bold text-neutral-700' : 'hidden sm:inline'}>
-                      {h.hour.slice(0, 2)}h
-                    </span>
-                  ))}
-                </div>
+                          {/* Rain Value Label on top of bar if non-zero */}
+                          {hasRain && (
+                            <span className={`text-[10px] sm:text-xs font-extrabold leading-none mb-1.5 font-mono tabular-nums ${isPeak ? 'text-red-600' : 'text-sky-700'}`}>
+                              {h.precipitationMm}
+                            </span>
+                          )}
 
+                          {/* Bar */}
+                          <div
+                            style={{ height: `${hasRain ? heightPct : 6}%` }}
+                            className={`w-full rounded-t-sm transition-all duration-300 ${
+                              isPeak
+                                ? 'bg-gradient-to-t from-red-600 to-amber-500 ring-1 ring-red-400'
+                                : hasRain
+                                ? 'bg-gradient-to-t from-[#0284c7] to-[#38bdf8] group-hover:from-sky-500 group-hover:to-sky-400'
+                                : 'bg-neutral-100 group-hover:bg-neutral-200'
+                            }`}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* X Axis Time Labels */}
+                  <div className="grid grid-cols-24 gap-1 sm:gap-1.5 text-center mt-2.5 text-[11px] sm:text-xs text-neutral-500 font-mono">
+                    {activeDayHourly.map((h, i) => (
+                      <span key={h.fullTime} className={i % 3 === 0 ? 'font-bold text-neutral-800' : 'hidden sm:inline'}>
+                        {h.hour.slice(0, 2)}h
+                      </span>
+                    ))}
+                  </div>
+
+                </div>
               </div>
 
             </div>
@@ -724,10 +913,10 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
             <div className="p-4 sm:p-5 border-b border-neutral-200 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 bg-neutral-50">
               <div>
                 <h3 className="font-extrabold text-sm text-neutral-900 tracking-tight">
-                  Auditoría Comparativa Nacional · {selectedDate}
+                  Auditoría Comparativa Nacional · {auditData.date}
                 </h3>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  Haz click en cualquier fila para auditar en detalle la curva horaria de esa sede
+                  Haz click en cualquier fila para auditar en detalle {auditData.daysCount > 1 ? 'la evolución diaria y curva horaria' : 'la curva horaria'} de esa sede
                 </p>
               </div>
 
@@ -781,7 +970,12 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                     <th className="py-3 px-4">Sede Real Plaza</th>
                     <th className="py-3 px-3">Ubicación</th>
                     <th className="py-3 px-3">Zona</th>
-                    <th className="py-3 px-3 text-right">Lluvia 24h (mm)</th>
+                    <th className="py-3 px-3 text-right">
+                      {auditData.daysCount > 1 ? `Acumulado (${auditData.daysCount}d)` : 'Lluvia 24h (mm)'}
+                    </th>
+                    {auditData.daysCount > 1 && (
+                      <th className="py-3 px-3 text-right">Máx. Diario</th>
+                    )}
                     <th className="py-3 px-3 text-right">Pico Horario</th>
                     <th className="py-3 px-3 text-right">Horas Lluvia</th>
                     <th className="py-3 px-3 text-right">Humedad Med.</th>
@@ -793,7 +987,7 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                 <tbody className="divide-y divide-neutral-100">
                   {filteredTableResults.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-8 text-center text-xs text-neutral-400">
+                      <td colSpan={auditData.daysCount > 1 ? 11 : 10} className="py-8 text-center text-xs text-neutral-400">
                         No se encontraron sedes que coincidan con los filtros aplicados.
                       </td>
                     </tr>
@@ -835,10 +1029,17 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold">
-                            <span className={hasRain ? 'text-[#0284c7] font-black' : 'text-neutral-400'}>
+                            <span className={hasRain ? 'text-[#7300E1] font-black' : 'text-neutral-400'}>
                               {row.totalRainMm.toFixed(1)} mm
                             </span>
                           </td>
+                          {auditData.daysCount > 1 && (
+                            <td className="py-2.5 px-3 text-right font-mono font-bold">
+                              <span className={row.maxDailyRainMm > 0 ? 'text-[#0284c7]' : 'text-neutral-400'}>
+                                {row.maxDailyRainMm.toFixed(1)} mm
+                              </span>
+                            </td>
+                          )}
                           <td className="py-2.5 px-3 text-right font-mono text-neutral-600">
                             {hasRain ? `${row.peakHourMm.toFixed(1)} mm/h (${row.peakHourTime})` : '-'}
                           </td>
@@ -868,7 +1069,7 @@ export const PrecipitationHistoryAudit: React.FC<PrecipitationHistoryAuditProps>
                                   : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-700'
                               }`}
                             >
-                              <span>Ver 24h</span>
+                              <span>{auditData.daysCount > 1 ? 'Ver rango' : 'Ver 24h'}</span>
                               <ChevronRight className="w-3 h-3" />
                             </button>
                           </td>

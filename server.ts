@@ -15,6 +15,7 @@ import type {
   RiskLevel,
   ObservedVsForecast,
   MallHistoricalAudit,
+  HistoricalDailyPoint,
   HistoricalHourlyPoint,
   HistoricalAuditResponse,
   AuditVerdict,
@@ -961,36 +962,140 @@ app.get('/api/weather/all', async (req: Request, res: Response) => {
   }
 });
 
-// Helper: Fetch historical audit for a mall on a specific past date
-async function fetchMallHistoricalAudit(mall: typeof REAL_PLAZA_MALLS[0], dateStr: string): Promise<MallHistoricalAudit> {
-  const cacheKey = `historical_${mall.id}_${dateStr}`;
+function isValidIsoDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === dateStr;
+}
+
+function buildDateRangeList(startDate: string, endDate: string): string[] {
+  const dates: string[] = [];
+  const cur = new Date(`${startDate}T00:00:00Z`);
+  const end = new Date(`${endDate}T00:00:00Z`);
+  while (cur <= end && dates.length <= 65) {
+    dates.push(cur.toISOString().slice(0, 10));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+function evaluateDailyHistoricalRisk(
+  isLima: boolean,
+  dailyPrecipSum: number,
+  peakHourMm: number,
+  hoursWithRain: number
+): { risk: RiskLevel; score: number; accion: string } {
+  if (isLima) {
+    if (dailyPrecipSum >= 4.0 || (dailyPrecipSum >= 3.0 && hoursWithRain >= 6)) {
+      return {
+        risk: 'ALERTA',
+        score: Math.min(95, 75 + Math.round(dailyPrecipSum * 4)),
+        accion: 'LIMA ALERTA CRÍTICA: Precipitación inusual en azoteas planas (>= 4.0 mm). Riesgo de sobrecarga en cubiertas y colapso de drywall. Despliegue de cuadrillas de emergencia y motobombas.'
+      };
+    }
+    if (dailyPrecipSum >= 2.0) {
+      return {
+        risk: 'PREVENTIVO',
+        score: 55,
+        accion: 'LIMA PREVENTIVO: Llovizna acumulada (2.0 - 3.9 mm). Inspección de canaletas pluviales en azotea, bombas de achique en sótanos y pisos antideslizantes en accesos.'
+      };
+    }
+    if (dailyPrecipSum >= 0.5 || hoursWithRain >= 4) {
+      return {
+        risk: 'VIGILANCIA',
+        score: 25,
+        accion: 'LIMA VIGILANCIA: Garúa costera (0.5 - 1.9 mm). Monitoreo de humedad relativa y supervisión de accesos comerciales por piso húmedo.'
+      };
+    }
+    return {
+      risk: 'NORMAL',
+      score: 5,
+      accion: 'LIMA NORMAL: Jornada seca o garúa insignificante (< 0.5 mm) sin afectación a la infraestructura comercial.'
+    };
+  }
+
+  if (dailyPrecipSum >= 25.0 || peakHourMm >= 6.0) {
+    return {
+      risk: 'ALERTA',
+      score: 85,
+      accion: 'Activación de compuertas anti-inundación, encendido de generadores de emergencia y despeje de sumideros pluviales de alto caudal.'
+    };
+  }
+  if (dailyPrecipSum >= 10.0 || peakHourMm >= 2.5) {
+    return {
+      risk: 'PREVENTIVO',
+      score: 60,
+      accion: 'Limpieza de trampas de grasa exteriores, verificación de bajantes pluviales y resguardo de mercadería en zonas de carga.'
+    };
+  }
+  if (dailyPrecipSum >= 2.0) {
+    return {
+      risk: 'VIGILANCIA',
+      score: 30,
+      accion: 'Vigilancia de drenajes y rondas de supervisión de mantenimiento.'
+    };
+  }
+  return {
+    risk: 'NORMAL',
+    score: 5,
+    accion: 'Jornada seca sin anomalías pluviales registradas.'
+  };
+}
+
+// Helper: Fetch historical audit for a mall over a date or date range
+async function fetchMallHistoricalAudit(
+  mall: typeof REAL_PLAZA_MALLS[0],
+  startDate: string,
+  endDate: string
+): Promise<MallHistoricalAudit> {
+  const cacheKey = `historical_${mall.id}_${startDate}_${endDate}`;
   const cached = getCached<MallHistoricalAudit>(cacheKey);
   if (cached) return cached;
 
   const lat = mall.latitud ?? -12.0464;
   const lon = mall.longitud ?? -77.0428;
+  const dateList = buildDateRangeList(startDate, endDate);
+  const daysCount = Math.max(1, dateList.length);
+  const dateLabel = daysCount === 1 ? startDate : `${startDate} al ${endDate}`;
 
-  const archiveUrl = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}&start_date=${dateStr}&end_date=${dateStr}&hourly=precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m&daily=precipitation_sum,temperature_2m_max,temperature_2m_min&timezone=America%2FLima`;
+  const archiveUrl = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}&start_date=${startDate}&end_date=${endDate}&hourly=precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m&daily=precipitation_sum,temperature_2m_max,temperature_2m_min&timezone=America%2FLima`;
 
   let archiveData: any;
   try {
-    const res = await fetch(archiveUrl, { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(archiveUrl, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) {
       throw new Error(`Archive status ${res.status}`);
     }
     archiveData = await res.json();
-  } catch (err: any) {
-    // If archive fails or date is very recent, fallback to forecast API past_days
+    const hasValidHourly = Array.isArray(archiveData?.hourly?.precipitation) &&
+      archiveData.hourly.precipitation.some((v: unknown) => v !== null && v !== undefined);
+    if (!hasValidHourly) {
+      throw new Error('Archive returned empty hourly data');
+    }
+  } catch {
+    // Fallback to forecast API past_days for very recent dates
     try {
-      const fallbackUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&past_days=14&forecast_days=1&hourly=precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m&timezone=America%2FLima`;
-      const fRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(8000) });
+      const fallbackUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&past_days=31&forecast_days=1&hourly=precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m&timezone=America%2FLima`;
+      const fRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(10000) });
       const fData = await fRes.json();
-      
+
+      const dateSet = new Set(dateList);
       const matchedIndices: number[] = [];
       fData.hourly?.time?.forEach((t: string, idx: number) => {
-        if (t.startsWith(dateStr)) matchedIndices.push(idx);
+        const dPart = t.split('T')[0];
+        if (dateSet.has(dPart)) matchedIndices.push(idx);
       });
-      
+
+      const dailySums = dateList.map(d => {
+        let sum = 0;
+        matchedIndices.forEach(i => {
+          if ((fData.hourly.time[i] || '').startsWith(d)) {
+            sum += fData.hourly.precipitation[i] || 0;
+          }
+        });
+        return Number(sum.toFixed(1));
+      });
+
       archiveData = {
         hourly: {
           time: matchedIndices.map(i => fData.hourly.time[i]),
@@ -1000,48 +1105,75 @@ async function fetchMallHistoricalAudit(mall: typeof REAL_PLAZA_MALLS[0], dateSt
           wind_speed_10m: matchedIndices.map(i => fData.hourly.wind_speed_10m[i]),
         },
         daily: {
-          precipitation_sum: [
-            matchedIndices.reduce((sum, i) => sum + (fData.hourly.precipitation[i] || 0), 0)
-          ]
+          time: dateList,
+          precipitation_sum: dailySums
         }
       };
-    } catch (eFallback) {
-      archiveData = { hourly: { time: [], precipitation: [] }, daily: { precipitation_sum: [0] } };
+    } catch {
+      archiveData = {
+        hourly: { time: [], precipitation: [] },
+        daily: { time: dateList, precipitation_sum: dateList.map(() => 0) }
+      };
     }
   }
 
   const hourlyTimes: string[] = archiveData?.hourly?.time || [];
-  const hourlyPrecips: number[] = archiveData?.hourly?.precipitation || [];
-  const hourlyTemps: number[] = archiveData?.hourly?.temperature_2m || [];
-  const hourlyHumids: number[] = archiveData?.hourly?.relative_humidity_2m || [];
-  const hourlyWinds: number[] = archiveData?.hourly?.wind_speed_10m || [];
+  const hourlyPrecips: Array<number | null> = archiveData?.hourly?.precipitation || [];
+  const hourlyTemps: Array<number | null> = archiveData?.hourly?.temperature_2m || [];
+  const hourlyHumids: Array<number | null> = archiveData?.hourly?.relative_humidity_2m || [];
+  const hourlyWinds: Array<number | null> = archiveData?.hourly?.wind_speed_10m || [];
 
   const hourly: HistoricalHourlyPoint[] = hourlyTimes.map((t, idx) => {
     const timePart = t.split('T')[1] || '00:00';
     return {
       hour: timePart.slice(0, 5),
       fullTime: t,
-      precipitationMm: Number((hourlyPrecips[idx] || 0).toFixed(2)),
-      temperatureC: Math.round(hourlyTemps[idx] || 20),
-      relativeHumidity: Math.round(hourlyHumids[idx] || 80),
-      windSpeedKmH: Math.round(hourlyWinds[idx] || 10)
+      precipitationMm: Number((hourlyPrecips[idx] ?? 0).toFixed(2)),
+      temperatureC: Math.round(hourlyTemps[idx] ?? 20),
+      relativeHumidity: Math.round(hourlyHumids[idx] ?? 80),
+      windSpeedKmH: Math.round(hourlyWinds[idx] ?? 10)
     };
   });
 
-  const dailyPrecipSum = archiveData?.daily?.precipitation_sum?.[0] !== undefined
-    ? Number(archiveData.daily.precipitation_sum[0].toFixed(1))
-    : Number(hourly.reduce((s, h) => s + h.precipitationMm, 0).toFixed(1));
+  // Group hourly points by date to compute per-day metrics accurately
+  const hourlyByDate: Record<string, HistoricalHourlyPoint[]> = {};
+  hourly.forEach(h => {
+    const dPart = h.fullTime.split('T')[0] || startDate;
+    if (!hourlyByDate[dPart]) hourlyByDate[dPart] = [];
+    hourlyByDate[dPart].push(h);
+  });
+
+  const dailyApiTimes: string[] = archiveData?.daily?.time || [];
+  const dailyApiSums: Array<number | null> = archiveData?.daily?.precipitation_sum || [];
+  const apiSumByDate: Record<string, number> = {};
+  dailyApiTimes.forEach((d, idx) => {
+    const val = dailyApiSums[idx];
+    if (typeof val === 'number' && !Number.isNaN(val)) {
+      apiSumByDate[d] = Number(val.toFixed(1));
+    }
+  });
+
+  const isLima = mall.zonaClimatica === 'Costa centro';
+  const riskPriority: Record<RiskLevel, number> = {
+    ALERTA: 4,
+    PREVENTIVO: 3,
+    VIGILANCIA: 2,
+    NORMAL: 1
+  };
 
   let peakHourMm = 0;
   let peakHourTime = '00:00';
+  let peakHourDate = startDate;
   let hoursWithRain = 0;
   let totalHumid = 0;
   let maxHumid = 0;
 
   hourly.forEach(h => {
+    const hDate = h.fullTime.split('T')[0] || startDate;
     if (h.precipitationMm > peakHourMm) {
       peakHourMm = h.precipitationMm;
       peakHourTime = h.hour;
+      peakHourDate = hDate;
     }
     if (h.precipitationMm > 0.05) {
       hoursWithRain++;
@@ -1052,66 +1184,77 @@ async function fetchMallHistoricalAudit(mall: typeof REAL_PLAZA_MALLS[0], dateSt
 
   const avgHumid = hourly.length > 0 ? Math.round(totalHumid / hourly.length) : 80;
 
-  // Correlate with session backend logs
-  const backendLog = historyRecords.find(r => 
-    r.mallId === mall.id && (r.fechaObjetivo === dateStr || r.timestampConsulta.includes(dateStr))
+  let maxDailyRainMm = 0;
+  let maxDailyRainDate = startDate;
+  let daysWithRain = 0;
+  let totalAccumulatedRainMm = 0;
+  let worstRiskEval = evaluateDailyHistoricalRisk(isLima, 0, 0, 0);
+
+  const dailyBreakdown: HistoricalDailyPoint[] = dateList.map(d => {
+    const dayHours = hourlyByDate[d] || [];
+    const hourlySum = Number(dayHours.reduce((s, h) => s + h.precipitationMm, 0).toFixed(1));
+    const daySum = apiSumByDate[d] !== undefined ? apiSumByDate[d] : hourlySum;
+
+    let dPeakMm = 0;
+    let dPeakTime = '00:00';
+    let dRainHours = 0;
+    dayHours.forEach(h => {
+      if (h.precipitationMm > dPeakMm) {
+        dPeakMm = h.precipitationMm;
+        dPeakTime = h.hour;
+      }
+      if (h.precipitationMm > 0.05) dRainHours++;
+    });
+
+    const dayEval = evaluateDailyHistoricalRisk(isLima, daySum, dPeakMm, dRainHours);
+    if (
+      riskPriority[dayEval.risk] > riskPriority[worstRiskEval.risk] ||
+      (riskPriority[dayEval.risk] === riskPriority[worstRiskEval.risk] && dayEval.score > worstRiskEval.score)
+    ) {
+      worstRiskEval = dayEval;
+    }
+
+    if (daySum > maxDailyRainMm) {
+      maxDailyRainMm = daySum;
+      maxDailyRainDate = d;
+    }
+    if (daySum > 0.05) daysWithRain++;
+    totalAccumulatedRainMm += daySum;
+
+    return {
+      date: d,
+      totalRainMm: Number(daySum.toFixed(1)),
+      peakHourMm: Number(dPeakMm.toFixed(2)),
+      peakHourTime: dPeakTime,
+      hoursWithRain: dRainHours,
+      riesgoCalculado: dayEval.risk
+    };
+  });
+
+  totalAccumulatedRainMm = Number(totalAccumulatedRainMm.toFixed(1));
+  maxDailyRainMm = Number(maxDailyRainMm.toFixed(1));
+
+  // Correlate with session backend logs across the audited date range
+  const backendLog = historyRecords.find(r =>
+    r.mallId === mall.id && r.fechaObjetivo >= startDate && r.fechaObjetivo <= endDate
   ) || null;
 
-  // Retrospective Risk Calculation using Regional Engine
-  const isLima = mall.zonaClimatica === 'Costa centro';
-  let retrospectiveRisk: RiskLevel = 'NORMAL';
-  let riskScore = 0;
-  let accionRecomendada = 'Operación normal y monitoreo estándar de drenajes.';
-
-  if (isLima) {
-    if (dailyPrecipSum >= 4.0 || (dailyPrecipSum >= 3.0 && hoursWithRain >= 6)) {
-      retrospectiveRisk = 'ALERTA';
-      riskScore = Math.min(95, 75 + Math.round(dailyPrecipSum * 4));
-      accionRecomendada = 'LIMA ALERTA CRÍTICA: Precipitación inusual en azoteas planas (>= 4.0 mm). Riesgo de sobrecarga en cubiertas y colapso de drywall. Despliegue de cuadrillas de emergencia y motobombas.';
-    } else if (dailyPrecipSum >= 2.0) {
-      retrospectiveRisk = 'PREVENTIVO';
-      riskScore = 55;
-      accionRecomendada = 'LIMA PREVENTIVO: Llovizna acumulada (2.0 - 3.9 mm). Inspección de canaletas pluviales en azotea, bombas de achique en sótanos y pisos antideslizantes en accesos.';
-    } else if (dailyPrecipSum >= 0.5 || hoursWithRain >= 4) {
-      retrospectiveRisk = 'VIGILANCIA';
-      riskScore = 25;
-      accionRecomendada = 'LIMA VIGILANCIA: Garúa costera (0.5 - 1.9 mm). Monitoreo de humedad relativa y supervisión de accesos comerciales por piso húmedo.';
-    } else {
-      retrospectiveRisk = 'NORMAL';
-      riskScore = 5;
-      accionRecomendada = 'LIMA NORMAL: Jornada seca o garúa insignificante (< 0.5 mm) sin afectación a la infraestructura comercial.';
-    }
-  } else {
-    // Provinces (Costa norte, Amazonía, Sierra)
-    if (dailyPrecipSum >= 25.0 || peakHourMm >= 6.0) {
-      retrospectiveRisk = 'ALERTA';
-      riskScore = 85;
-      accionRecomendada = 'Activación de compuertas anti-inundación, encendido de generadores de emergencia y despeje de sumideros pluviales de alto caudal.';
-    } else if (dailyPrecipSum >= 10.0 || peakHourMm >= 2.5) {
-      retrospectiveRisk = 'PREVENTIVO';
-      riskScore = 60;
-      accionRecomendada = 'Limpieza de trampas de grasa exteriores, verificación de bajantes pluviales y resguardo de mercadería en zonas de carga.';
-    } else if (dailyPrecipSum >= 2.0) {
-      retrospectiveRisk = 'VIGILANCIA';
-      riskScore = 30;
-      accionRecomendada = 'Vigilancia de drenajes y rondas de supervisión de mantenimiento.';
-    } else {
-      retrospectiveRisk = 'NORMAL';
-      riskScore = 5;
-      accionRecomendada = 'Jornada seca sin anomalías pluviales registradas.';
-    }
-  }
-
-  // Audit verdict
+  // Audit verdict & diagnostic narrative
   let veredicto: AuditVerdict = 'DIA_SECO';
-  let resumenDiagnostico = `En la fecha auditada (${dateStr}), no se registraron precipitaciones (0.0 mm) en las coordenadas de azotea de ${mall.nombre}.`;
+  let resumenDiagnostico = daysCount === 1
+    ? `En la fecha auditada (${startDate}), no se registraron precipitaciones (0.0 mm) en las coordenadas de azotea de ${mall.nombre}.`
+    : `En el rango auditado del ${startDate} al ${endDate} (${daysCount} días), no se registraron precipitaciones (0.0 mm acumulados) en ${mall.nombre}.`;
 
-  if (dailyPrecipSum >= (isLima ? 2.0 : 10.0)) {
+  if (maxDailyRainMm >= (isLima ? 2.0 : 10.0) || totalAccumulatedRainMm >= (isLima ? 4.0 : 20.0)) {
     veredicto = 'CONFIRMADO_LLUVIA';
-    resumenDiagnostico = `Precipitación acumulada significativa de ${dailyPrecipSum} mm con pico horario de ${peakHourMm} mm/h a las ${peakHourTime}. El registro atmosférico confirma impacto sobre infraestructura que requirió respuesta operativa inmediata.`;
-  } else if (dailyPrecipSum > 0.05) {
+    resumenDiagnostico = daysCount === 1
+      ? `Precipitación acumulada significativa de ${totalAccumulatedRainMm} mm con pico horario de ${peakHourMm} mm/h a las ${peakHourTime}. El registro atmosférico confirma impacto sobre infraestructura que requirió respuesta operativa inmediata.`
+      : `Precipitación acumulada de ${totalAccumulatedRainMm} mm en ${daysCount} días (${daysWithRain} días con lluvia y ${hoursWithRain} horas activas). El máximo diario fue de ${maxDailyRainMm} mm el ${maxDailyRainDate}, con pico horario de ${peakHourMm} mm/h (${peakHourDate} ${peakHourTime}).`;
+  } else if (totalAccumulatedRainMm > 0.05) {
     veredicto = 'GARUA_DETECTADA';
-    resumenDiagnostico = `Se detectó ${isLima ? 'garúa/llovizna costera persistente' : 'chubasco ligero'} acumulando ${dailyPrecipSum} mm a lo largo de ${hoursWithRain} horas, alcanzando un pico de ${peakHourMm} mm/h a las ${peakHourTime} con humedad promedio de ${avgHumid}%.`;
+    resumenDiagnostico = daysCount === 1
+      ? `Se detectó ${isLima ? 'garúa/llovizna costera persistente' : 'chubasco ligero'} acumulando ${totalAccumulatedRainMm} mm a lo largo de ${hoursWithRain} horas, alcanzando un pico de ${peakHourMm} mm/h a las ${peakHourTime} con humedad promedio de ${avgHumid}%.`
+      : `Se detectó ${isLima ? 'garúa/llovizna costera' : 'precipitación ligera'} acumulando ${totalAccumulatedRainMm} mm en ${daysWithRain} de ${daysCount} días (${hoursWithRain} horas totales), con máximo diario de ${maxDailyRainMm} mm el ${maxDailyRainDate} y pico horario de ${peakHourMm} mm/h.`;
   }
 
   const auditRecord: MallHistoricalAudit = {
@@ -1122,20 +1265,28 @@ async function fetchMallHistoricalAudit(mall: typeof REAL_PLAZA_MALLS[0], dateSt
     zonaClimatica: mall.zonaClimatica,
     latitud: lat,
     longitud: lon,
-    date: dateStr,
-    totalRainMm: dailyPrecipSum,
+    date: dateLabel,
+    startDate,
+    endDate,
+    daysCount,
+    totalRainMm: totalAccumulatedRainMm,
+    maxDailyRainMm,
+    maxDailyRainDate,
     peakHourMm: Number(peakHourMm.toFixed(2)),
     peakHourTime,
+    peakHourDate,
+    daysWithRain,
     hoursWithRain,
     avgRelativeHumidity: avgHumid,
     maxRelativeHumidity: maxHumid,
-    riesgoCalculado: retrospectiveRisk,
-    riesgoScore: riskScore,
+    riesgoCalculado: worstRiskEval.risk,
+    riesgoScore: worstRiskEval.score,
     veredictoAuditoria: veredicto,
     resumenDiagnostico,
-    accionRecomendada,
+    accionRecomendada: worstRiskEval.accion,
     registradoEnBackend: !!backendLog,
     registroBackendDetalle: backendLog,
+    dailyBreakdown,
     hourly,
     fuenteUrl: archiveUrl
   };
@@ -1144,14 +1295,27 @@ async function fetchMallHistoricalAudit(mall: typeof REAL_PLAZA_MALLS[0], dateSt
   return auditRecord;
 }
 
-// 3. Historical Precipitation Audit API
+// 3. Historical Precipitation Audit API (supports single date or startDate/endDate range)
 app.get('/api/weather/historical', async (req: Request, res: Response) => {
-  const dateStr = (req.query.date as string) || '2026-10-15';
-  const mallId = (req.query.mallId as string) || 'all';
+  const singleDate = typeof req.query.date === 'string' ? req.query.date : '';
+  const startDate = (typeof req.query.startDate === 'string' && req.query.startDate) || singleDate || '2026-10-15';
+  const endDate = (typeof req.query.endDate === 'string' && req.query.endDate) || startDate;
+  const mallId = (typeof req.query.mallId === 'string' && req.query.mallId) || 'all';
 
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+  if (!isValidIsoDate(startDate) || !isValidIsoDate(endDate)) {
     return res.status(400).json({ error: 'Formato de fecha inválido. Utilice YYYY-MM-DD (ej: 2026-10-15)' });
   }
+
+  if (startDate > endDate) {
+    return res.status(400).json({ error: 'La fecha inicial no puede ser posterior a la fecha final.' });
+  }
+
+  const diffDays = Math.floor((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86400000) + 1;
+  if (diffDays > 62) {
+    return res.status(400).json({ error: 'El rango máximo permitido por auditoría es de 62 días.' });
+  }
+
+  const dateLabel = diffDays === 1 ? startDate : `${startDate} al ${endDate}`;
 
   try {
     if (mallId !== 'all') {
@@ -1159,20 +1323,35 @@ app.get('/api/weather/historical', async (req: Request, res: Response) => {
       if (!mall) {
         return res.status(404).json({ error: `Mall '${mallId}' no encontrado` });
       }
-      const singleAudit = await fetchMallHistoricalAudit(mall, dateStr);
+      const singleAudit = await fetchMallHistoricalAudit(mall, startDate, endDate);
+      const hasRain = singleAudit.totalRainMm > 0;
       const response: HistoricalAuditResponse = {
-        date: dateStr,
+        date: dateLabel,
+        startDate,
+        endDate,
+        daysCount: diffDays,
         mallId,
         results: [singleAudit],
         totalMalls: 1,
-        mallsWithRain: singleAudit.totalRainMm > 0 ? 1 : 0,
-        maxRainMall: singleAudit.totalRainMm > 0 ? { nombre: singleAudit.mallNombre, mm: singleAudit.totalRainMm } : null
+        mallsWithRain: hasRain ? 1 : 0,
+        maxRainMall: hasRain ? {
+          nombre: singleAudit.mallNombre,
+          mm: singleAudit.maxDailyRainMm,
+          date: singleAudit.maxDailyRainDate,
+          peakHourMm: singleAudit.peakHourMm,
+          peakHourTime: singleAudit.peakHourTime
+        } : null,
+        maxAccumulatedMall: hasRain ? {
+          nombre: singleAudit.mallNombre,
+          mm: singleAudit.totalRainMm,
+          daysWithRain: singleAudit.daysWithRain
+        } : null
       };
       return res.json(response);
     }
 
     // All malls
-    const cacheKey = `historical_all_${dateStr}`;
+    const cacheKey = `historical_all_${startDate}_${endDate}`;
     const cached = getCached<HistoricalAuditResponse>(cacheKey);
     if (cached) {
       return res.json(cached);
@@ -1182,28 +1361,54 @@ app.get('/api/weather/historical', async (req: Request, res: Response) => {
     const chunkSize = 6;
     for (let i = 0; i < REAL_PLAZA_MALLS.length; i += chunkSize) {
       const chunk = REAL_PLAZA_MALLS.slice(i, i + chunkSize);
-      const chunkRes = await Promise.all(chunk.map(m => fetchMallHistoricalAudit(m, dateStr)));
+      const chunkRes = await Promise.all(chunk.map(m => fetchMallHistoricalAudit(m, startDate, endDate)));
       results.push(...chunkRes);
     }
 
-    // Sort by rain descending, then risk score descending
+    // Sort by accumulated rain descending, then max daily rain descending, then risk score
     results.sort((a, b) => {
       if (b.totalRainMm !== a.totalRainMm) return b.totalRainMm - a.totalRainMm;
+      if (b.maxDailyRainMm !== a.maxDailyRainMm) return b.maxDailyRainMm - a.maxDailyRainMm;
       return b.riesgoScore - a.riesgoScore;
     });
 
     const mallsWithRain = results.filter(r => r.totalRainMm > 0).length;
-    const maxRainMall = results.length > 0 && results[0].totalRainMm > 0
-      ? { nombre: results[0].mallNombre, mm: results[0].totalRainMm }
+    const topAccumulated = results[0];
+    const maxAccumulatedMall = topAccumulated && topAccumulated.totalRainMm > 0
+      ? {
+          nombre: topAccumulated.mallNombre,
+          mm: topAccumulated.totalRainMm,
+          daysWithRain: topAccumulated.daysWithRain
+        }
+      : null;
+
+    let topMaxDailyMall: MallHistoricalAudit | null = null;
+    for (const r of results) {
+      if (r.maxDailyRainMm > 0 && (!topMaxDailyMall || r.maxDailyRainMm > topMaxDailyMall.maxDailyRainMm)) {
+        topMaxDailyMall = r;
+      }
+    }
+    const maxRainMall = topMaxDailyMall
+      ? {
+          nombre: topMaxDailyMall.mallNombre,
+          mm: topMaxDailyMall.maxDailyRainMm,
+          date: topMaxDailyMall.maxDailyRainDate,
+          peakHourMm: topMaxDailyMall.peakHourMm,
+          peakHourTime: topMaxDailyMall.peakHourTime
+        }
       : null;
 
     const response: HistoricalAuditResponse = {
-      date: dateStr,
+      date: dateLabel,
+      startDate,
+      endDate,
+      daysCount: diffDays,
       mallId: 'all',
       results,
       totalMalls: results.length,
       mallsWithRain,
-      maxRainMall
+      maxRainMall,
+      maxAccumulatedMall
     };
 
     setCache(cacheKey, response);
